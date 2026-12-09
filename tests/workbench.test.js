@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -74,5 +74,60 @@ test('business investigation outcomes and command errors have distinct exit path
     assert.deepEqual(await readdir(path), []);
   } finally {
     await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('disclose issues a reviewer-only material and the independent entry verifies it without the cabinet', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'visit-witness-credential-cli-'));
+  const handover = await mkdtemp(join(tmpdir(), 'visit-handover-cli-'));
+  try {
+    await visit('collect', '--cabinet', dir, '--id', 'round', '--situation', 'parallel');
+    const archiveBefore = await readFile(join(dir, 'round.json'), 'utf8');
+    const material = join(handover, 'visit-41.json');
+    const issued = await visit('disclose', '--cabinet', dir, '--id', 'round', '--visit', '41', '--out', material);
+    assert.equal(issued.result, 'confirmed');
+    assert.equal(issued.frames > 0, true);
+    assert.match(issued.credentialId, /^disc-[a-f0-9]{32}$/);
+
+    // Independent reviewer CLI: only the material file is needed.
+    const checked = await command(process.execPath, ['bin/reviewer.js', '--material', material], { encoding: 'utf8' });
+    assert.equal(checked.stderr, '');
+    const report = JSON.parse(checked.stdout);
+    assert.equal(report.status, 'verified');
+    assert.equal(report.subject.visit, 41);
+    assert.equal(report.anchors.tapeSha256, issued.tapeSha256);
+
+    // Tampered material is refused with the dedicated reviewer exit code 65.
+    const tampered = join(handover, 'tampered.json');
+    const envelope = JSON.parse(await readFile(material, 'utf8'));
+    envelope.credential.claim.result = 'needs-evidence';
+    await writeFile(tampered, JSON.stringify(envelope));
+    await assert.rejects(command(process.execPath, ['bin/reviewer.js', '--material', tampered]), (error) => {
+      assert.equal(error.code, 65);
+      assert.equal(JSON.parse(error.stderr).code, 'CREDENTIAL');
+      return true;
+    });
+
+    // The internal register is the only new cabinet content; archives stay byte-identical.
+    assert.equal(await readFile(join(dir, 'round.json'), 'utf8'), archiveBefore);
+    const register = await visit('disclosures', '--cabinet', dir);
+    assert.equal(register.items.length, 1);
+    assert.deepEqual(register.items.map(({ caseId, visit }) => ({ caseId, visit })), [{ caseId: 'round', visit: 41 }]);
+    const filtered = await visit('disclosures', '--cabinet', dir, '--id', 'round');
+    assert.equal(filtered.items.length, 1);
+
+    // Output collision is a conflict, and an unknown visit is not found.
+    await assert.rejects(visit('disclose', '--cabinet', dir, '--id', 'round', '--visit', '41',
+      '--out', material), (error) => error.code === 73);
+    await assert.rejects(visit('disclose', '--cabinet', dir, '--id', 'round', '--visit', '99',
+      '--out', join(handover, 'x.json')), (error) => error.code === 66);
+
+    // Reviewing a non-existent material is a 65 failure, bad arguments are 64.
+    await assert.rejects(command(process.execPath, ['bin/reviewer.js', '--material', join(handover, 'missing.json')]),
+      (error) => error.code === 65);
+    await assert.rejects(command(process.execPath, ['bin/reviewer.js']), (error) => error.code === 64);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(handover, { recursive: true, force: true });
   }
 });

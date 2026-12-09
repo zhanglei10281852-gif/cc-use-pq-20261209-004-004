@@ -42,7 +42,7 @@ function sequenceCheck({ arrival, confirmation, departure }, issues) {
   }
 }
 
-function reconstruct(visit, events) {
+function reconstructVisit(visit, events) {
   const authorityIssues = [];
   const sightingIssues = [];
   const visitEvents = events.filter((event) => allowedKinds.has(event.kind));
@@ -83,7 +83,7 @@ function group(records) {
 }
 
 export function auditTape(tape) {
-  const visits = group(tape.records).map(([visit, events]) => reconstruct(visit, events));
+  const visits = group(tape.records).map(([visit, events]) => reconstructVisit(visit, events));
   const counts = { confirmed: 0, outsideAuthority: 0, needsEvidence: 0 };
   for (const { result } of visits) {
     if (result === arrived) counts.confirmed++;
@@ -102,6 +102,23 @@ export function auditTape(tape) {
       terminalEnd: reference(tape.end),
     },
   };
+}
+
+// Re-adjudicate one visit from decoded frames alone. Used by the standalone
+// credential reviewer, which never sees the cabinet or the full native tape.
+export function adjudicateVisit(visit, records) {
+  demand(Number.isSafeInteger(visit) && visit > 0 && visit <= 0xffffffff, 'REVIEW', 'Invalid visit identity');
+  demand(Array.isArray(records) && records.length > 0, 'REVIEW', 'A visit needs at least one frame');
+  const events = records.filter((event) => event.kind !== 'end');
+  demand(events.length > 0, 'REVIEW', 'Disclosed frames do not describe a visit');
+  for (const event of events) {
+    demand(event.actor === 'office' || event.visit === visit, 'REVIEW', 'Disclosed field frame belongs to another visit');
+  }
+  // Every native frame names its visit, including office dispatch frames,
+  // so scope the adjudication to frames that actually belong to this visit.
+  const scoped = events.filter((event) => event.visit === visit);
+  demand(scoped.length > 0, 'REVIEW', 'Disclosed frames do not describe the selected visit');
+  return reconstructVisit(visit, scoped);
 }
 
 export function projectVisit(visit) {

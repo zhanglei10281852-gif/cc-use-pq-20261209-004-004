@@ -8,6 +8,7 @@
   "scripts": {
     "build": "node native/artifact.js",
     "test": "node --test tests/*.test.js",
-    "acceptance": "node bin/acceptance.js"
+    "acceptance": "node bin/acceptance.js",
+    "review-credential": "node bin/reviewer.js"
   }
 }

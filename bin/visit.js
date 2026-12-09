@@ -1,11 +1,14 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { open } from 'node:fs/promises';
 import { qualify } from '../ledger/qualification.js';
 import { Cabinet } from '../ledger/cabinet.js';
 import { contrastEvidence } from '../ledger/contrast.js';
 import { prepareEvidence } from '../ledger/envelope.js';
-import { demand, key } from '../lib/contract.js';
+import { encodeCredential, issueCredential } from '../ledger/credential.js';
+import { DisclosureRegister } from '../ledger/disclosure.js';
+import { demand, key, VisitFault } from '../lib/contract.js';
 import { confirmArtifact, withTerminal } from '../native/artifact.js';
 import { runTerminal, validateSituation } from '../native/collection.js';
 import { deliveryBreakdown, explainFrame } from '../review/proofs.js';
@@ -27,6 +30,8 @@ const commands = {
   qualify: { required: ['cabinet', 'anchor'], optional: ['cap'] },
   extract: { required: ['cabinet', 'id', 'first'], optional: ['last'] },
   timing: { required: ['cabinet', 'id'], optional: ['visit', 'examples'] },
+  disclose: { required: ['cabinet', 'id', 'visit', 'out'], optional: [] },
+  disclosures: { required: ['cabinet'], optional: ['id'] },
 };
 
 function option(value, label) {
@@ -91,7 +96,54 @@ export async function dispatch(args) {
     return { ...result, delivery: compareDelivery(a.tape, b.tape) };
   }
   if (name === 'qualify') return qualify(cabinet, values.anchor, { maxRecords: option(values.cap, 'cap') });
+  if (name === 'disclosures') {
+    const register = new DisclosureRegister(cabinet.path);
+    const ledger = await register.list();
+    if (!values.id) return ledger;
+    key(values.id);
+    return { items: ledger.items.filter((entry) => entry.caseId === values.id) };
+  }
   const { body, tape } = await cabinet.get(values.id);
+  if (name === 'disclose') {
+    const visit = option(values.visit, 'visit');
+    const envelope = issueCredential(body, tape, visit);
+    const text = encodeCredential(envelope);
+    const target = resolve(values.out);
+    let handle;
+    try {
+      handle = await open(target, 'wx', 0o600);
+    } catch (error) {
+      if (error.code === 'EEXIST') throw new VisitFault('CONFLICT', 'Credential output already exists: ' + target);
+      throw error;
+    }
+    try {
+      await handle.writeFile(text, { encoding: 'utf8' });
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const entry = await new DisclosureRegister(cabinet.path).record({
+      caseId: body.id,
+      visit,
+      issuedAt: envelope.credential.subject.issuedAt,
+      tapeSha256: envelope.credential.anchors.tapeSha256,
+      merkleRoot: envelope.credential.anchors.merkleRoot,
+      result: envelope.credential.claim.result,
+      frameCount: envelope.credential.coverage.frameCount,
+      credentialDigest: envelope.digest,
+    });
+    return {
+      credentialId: entry.credentialId,
+      output: target,
+      caseId: body.id,
+      visit,
+      result: envelope.credential.claim.result,
+      frames: envelope.credential.coverage.frameCount,
+      credentialDigest: envelope.digest,
+      tapeSha256: envelope.credential.anchors.tapeSha256,
+      merkleRoot: envelope.credential.anchors.merkleRoot,
+    };
+  }
   if (name === 'frame') return explainFrame(body, tape, option(values.number, 'number'));
   if (name === 'sources') return deliveryBreakdown(body, tape, { visit: option(values.visit, 'visit') });
   if (name === 'tape') return inspectTape(tape, body.review, {
@@ -127,6 +179,8 @@ const help = [
   'qualify   --cabinet DIR --anchor ID [--cap N]',
   'extract   --cabinet DIR --id ID --first N [--last N]',
   'timing    --cabinet DIR --id ID [--visit N] [--examples N]',
+  'disclose  --cabinet DIR --id ID --visit N --out FILE',
+  'disclosures --cabinet DIR [--id ID]',
   'artifact',
 ].join('\n');
 

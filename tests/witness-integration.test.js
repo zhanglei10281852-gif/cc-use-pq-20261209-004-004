@@ -10,9 +10,11 @@ import { deliveryBreakdown, explainFrame } from '../review/proofs.js';
 import { Cabinet } from '../ledger/cabinet.js';
 import { contrastEvidence } from '../ledger/contrast.js';
 import { decodeEvidence, encodeEvidence, prepareEvidence } from '../ledger/envelope.js';
+import { encodeCredential, issueCredential, sealCredential, verifyCredential } from '../ledger/credential.js';
 import { qualify } from '../ledger/qualification.js';
 import { sha256 } from '../lib/contract.js';
 import { extractFrames } from '../wire/extract.js';
+import { reviewMaterial } from '../bin/reviewer.js';
 
 const fixtures = new Map();
 const conditions = ['routine', 'revoked', 'unconfirmed', 'late', 'parallel'];
@@ -220,4 +222,70 @@ test('different build observations can be read but cannot be reported as equival
   assert.equal(delta.reports[0].current.observed.arrival, delta.reports[0].previous.observed.arrival);
   two.origin.buildId = 'a0'.repeat(20);
   assert.deepEqual(contrastEvidence(one, two).mismatches, ['executable']);
+});
+
+test('a real two-visit native round yields one-visit credentials that an isolated reviewer can verify', async () => {
+  await isolated(async (cabinet) => {
+    const body = provisional('parallel', 'dual');
+    await cabinet.put(body);
+    const stored = await cabinet.get('dual');
+    assert.equal(stored.body.tapeSha256, sha256(fixtures.get('parallel').raw));
+
+    // Each visit gets its own material derived from the same native tape.
+    const first = issueCredential(stored.body, stored.tape, 41);
+    const second = issueCredential(stored.body, stored.tape, 42);
+    assert.equal(first.credential.anchors.tapeSha256, stored.body.tapeSha256);
+    assert.equal(first.credential.anchors.merkleRoot, second.credential.anchors.merkleRoot);
+
+    // The reviewer only receives one file. It must verify without the cabinet.
+    const material = encodeCredential(first);
+    const report = verifyCredential(material);
+    assert.equal(report.status, 'verified');
+    assert.equal(report.claim.result, 'confirmed');
+    assert.deepEqual(report.positions, first.credential.coverage.frames);
+
+    // The sibling visit's field evidence must never appear in the handover.
+    for (const frame of first.credential.frames) {
+      if (frame.actor !== 'office') {
+        assert.notEqual(Buffer.from(frame.bytes, 'hex').readUInt32LE(12), 42);
+      }
+    }
+    assert.ok(!material.includes('tapeBase64'));
+    assert.ok(!material.includes('"situation"'));
+
+    // Tampering with the material after handover is visible to the reviewer:
+    // splice the sibling family's arrival into this visit's arrival slot.
+    const spliced = structuredClone(first.credential);
+    const foreign = second.credential.frames.find((entry) => entry.kind === 'arrive' && entry.frame === 8);
+    const slot = spliced.frames.findIndex((entry) => entry.frame === 7);
+    spliced.frames[slot] = { ...foreign, frame: 7 };
+    // Keep the handover label consistent with the foreign native bytes; the
+    // visit identity inside those bytes and the Merkle proof still expose it.
+    spliced.coverage.frames = spliced.frames.map((entry) => entry.frame);
+    assert.throws(() => verifyCredential(encodeCredential(sealCredential(spliced))),
+      (error) => error.code === 'CREDENTIAL' || error.code === 'ARCHIVE');
+
+    // The standalone reviewer entry point works from a file path alone and
+    // shares no cabinet/native import surface.
+    const handover = join(await mkdtemp(join(tmpdir(), 'visit-handover-')), 'visit-41.json');
+    await writeFile(handover, material, { mode: 0o600 });
+    const reviewed = await reviewMaterial(['--material', handover]);
+    assert.equal(reviewed.status, 'verified');
+    assert.equal(reviewed.subject.visit, 41);
+    await assert.rejects(reviewMaterial([]), { code: 'INPUT' });
+    await assert.rejects(reviewMaterial(['--material', handover, '--material', handover]),
+      (error) => error.code === 'INPUT' || String(error.code).startsWith('ERR_PARSE_ARGS'));
+  });
+});
+
+test('reviewer module graph is independent of the cabinet and the native terminal', async () => {
+  const source = await readFile(new URL('../ledger/credential.js', import.meta.url), 'utf8');
+  const imports = [...source.matchAll(/^import .* from '([^']+)'/gm)].map((match) => match[1]);
+  assert.ok(imports.every((specifier) => !specifier.includes('cabinet') && !specifier.includes('disclosure')));
+  assert.ok(imports.every((specifier) => !specifier.startsWith('../native')));
+  assert.ok(imports.every((specifier) => !specifier.startsWith('node:')));
+  const reviewer = await readFile(new URL('../bin/reviewer.js', import.meta.url), 'utf8');
+  const reviewerImports = [...reviewer.matchAll(/^import .* from '([^']+)'/gm)].map((match) => match[1]);
+  assert.deepEqual(reviewerImports, ['node:fs/promises', 'node:path', 'node:url', 'node:util',
+    '../ledger/credential.js']);
 });
